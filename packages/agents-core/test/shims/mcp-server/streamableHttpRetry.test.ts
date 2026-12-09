@@ -7,7 +7,11 @@ import {
   it,
   vi,
 } from 'vitest';
-import { SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
+import {
+  SdkError,
+  SdkErrorCode,
+  SdkHttpError,
+} from '@modelcontextprotocol/client';
 import { MCPServerStreamableHttp } from '../../../src/mcp';
 import type { Logger } from '../../../src/logger';
 import { NodeMCPServerStreamableHttp } from '../../../src/shims/mcp-server/node';
@@ -1695,6 +1699,65 @@ describe('NodeMCPServerStreamableHttp closed-session recovery', () => {
       expect(
         MockStreamableHTTPClientTransport.instances[2].closeMock,
       ).toHaveBeenCalledTimes(1);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('starts a new session and retries when the server no longer knows the session', async () => {
+    MockClient.callToolHandlers = [
+      async () => {
+        throw new SdkHttpError(
+          SdkErrorCode.ClientHttpNotImplemented,
+          'Error POSTing to endpoint: Session not found',
+          { status: 404, statusText: 'Not Found' },
+        );
+      },
+      async () => ({
+        content: [{ type: 'text', text: 'new-session' }],
+      }),
+    ];
+
+    const server = createServer('session-not-found-server');
+    await server.connect();
+
+    try {
+      const result = await server.callTool('mock-tool', null);
+
+      expect(result).toEqual([{ type: 'text', text: 'new-session' }]);
+      expect(MockStreamableHTTPClientTransport.instances).toHaveLength(2);
+      expect(
+        MockStreamableHTTPClientTransport.instances[1].options.sessionId,
+      ).toBeUndefined();
+      expect(
+        MockStreamableHTTPClientTransport.instances[0].terminateSessionMock,
+      ).not.toHaveBeenCalled();
+      expect(server.sessionId).toBe('generated-session-1');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('does not reconnect on other HTTP errors', async () => {
+    MockClient.callToolHandlers = [
+      async () => {
+        throw new SdkHttpError(
+          SdkErrorCode.ClientHttpNotImplemented,
+          'Error POSTing to endpoint: boom',
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+      },
+    ];
+
+    const server = createServer('http-500-server');
+    await server.connect();
+
+    try {
+      await expect(server.callTool('mock-tool', null)).rejects.toBeInstanceOf(
+        SdkHttpError,
+      );
+      expect(MockStreamableHTTPClientTransport.instances).toHaveLength(1);
+      expect(server.sessionId).toBe('generated-session-0');
     } finally {
       await server.close();
     }

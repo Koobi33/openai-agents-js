@@ -302,7 +302,7 @@ function assertMcpToolListingIsCurrent(args: {
 }
 
 type StreamableHttpToolRecoveryStrategy =
-  'none' | 'reconnect-only' | 'reconnect-and-retry';
+  'none' | 'reconnect-only' | 'reconnect-and-retry' | 'new-session-and-retry';
 
 function hasSessionTransport(
   transport: any,
@@ -1739,8 +1739,9 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     cause: unknown;
     failedClient: Client;
     failedStateVersion: number;
+    newSession?: boolean;
   }): Promise<Client> {
-    const { cause, failedClient, failedStateVersion } = args;
+    const { cause, failedClient, failedStateVersion, newSession } = args;
 
     if (this.isClosed) {
       throw attachCause(
@@ -1785,7 +1786,9 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
     const previousTransport = this.transport;
     const reconnectPromise = (async () => {
       const sessionId =
-        previousTransport && hasSessionTransport(previousTransport)
+        !newSession &&
+        previousTransport &&
+        hasSessionTransport(previousTransport)
           ? previousTransport.sessionId
           : undefined;
       const protocolVersion = getTransportProtocolVersion(previousTransport);
@@ -1905,6 +1908,17 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
 
     if (error instanceof SdkError && error.code === SdkErrorCode.NotConnected) {
       return client.transport == null ? 'reconnect-and-retry' : 'none';
+    }
+
+    // HTTP 404 on a request that carried a session id means the server no
+    // longer knows the session and did not run the request. The MCP spec
+    // requires starting a new session with a fresh initialize.
+    if (
+      error instanceof clientModule.SdkHttpError &&
+      (error.data as { status?: unknown } | undefined)?.status === 404 &&
+      getSessionId(client.transport) !== undefined
+    ) {
+      return 'new-session-and-retry';
     }
 
     // MCP SDK v2 currently throws this plain Error after a transport detaches.
@@ -2156,6 +2170,7 @@ export class NodeMCPServerStreamableHttp extends BaseMCPServerStreamableHttp {
             cause: error,
             failedClient: client,
             failedStateVersion: callToolStateVersion,
+            newSession: recoveryStrategy === 'new-session-and-retry',
           }),
       );
 
