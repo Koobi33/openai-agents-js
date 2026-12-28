@@ -53,6 +53,7 @@ import { getToolInvocationFingerprint } from '../src/toolInvocation';
 import {
   ScriptedModel,
   assistantMessage,
+  functionCall,
   modelError,
   modelResponse,
   modelStream,
@@ -4786,6 +4787,75 @@ describe('Runner.run (streaming)', () => {
     expect(saveInputSpy).toHaveBeenCalledTimes(1);
     expect(saveResultSpy).not.toHaveBeenCalled();
     expect(guardrail.execute).toHaveBeenCalledTimes(1);
+  });
+
+  function createOnCallAgent(modelAfterTool: ScriptedModelInput) {
+    return new Agent({
+      name: 'OnCall',
+      model: new ScriptedModel([
+        [functionCall('restart', {}, { callId: 'call-1' })],
+        modelAfterTool,
+      ]),
+      tools: [
+        tool({
+          name: 'restart',
+          description: 'Restart a service.',
+          parameters: z.object({}),
+          execute: async () => 'restarted',
+        }),
+      ],
+    });
+  }
+
+  it('keeps finished tool calls in the Session when a user stops the stream', async () => {
+    const controller = new AbortController();
+    const session = new MemorySession();
+    const agent = createOnCallAgent(
+      modelStreamResponder(({ request }) => {
+        controller.abort();
+        request.signal?.throwIfAborted();
+        return [];
+      }),
+    );
+
+    const result = await run(agent, 'Restart checkout', {
+      session,
+      stream: true,
+      signal: controller.signal,
+    });
+    await result.completed;
+
+    const finishedTurn = [
+      { role: 'user', content: 'Restart checkout' },
+      { type: 'function_call', callId: 'call-1' },
+      { type: 'function_call_result', callId: 'call-1' },
+    ];
+    expect(result.cancelled).toBe(true);
+    expect(await session.getItems()).toMatchObject(finishedTurn);
+
+    const restored = await RunState.fromString(agent, result.state.toString());
+    agent.model = new ScriptedModel([[fakeModelMessage('done')]]);
+    await run(agent, restored, { session });
+    expect(await session.getItems()).toMatchObject([
+      ...finishedTurn,
+      fakeModelMessage('done'),
+    ]);
+  });
+
+  it('keeps only the input in the Session when a streamed run fails after a tool', async () => {
+    const session = new MemorySession();
+    const failure = new Error('stream failed');
+
+    const result = await run(
+      createOnCallAgent(modelError(failure)),
+      'Restart checkout',
+      { session, stream: true },
+    );
+
+    await expect(result.completed).rejects.toBe(failure);
+    expect(await session.getItems()).toMatchObject([
+      { role: 'user', content: 'Restart checkout' },
+    ]);
   });
 
   it('restores a failed stream when the Session saved its input', async () => {

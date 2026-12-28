@@ -4260,13 +4260,28 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       if (
         ensureStreamInputPersisted &&
         sentInputToModel &&
-        !streamInputPersisted &&
         !guardrailTracker.failed &&
         !suppressStreamInputPersistence
       ) {
         try {
-          await ensureStreamInputPersisted(result.state);
-          markSessionHistoryTransactionInputPersisted(result.state);
+          if (!streamInputPersisted) {
+            await ensureStreamInputPersisted(result.state);
+            markSessionHistoryTransactionInputPersisted(result.state);
+            streamInputPersisted = true;
+          }
+          // A user can stop a run after its tools have acted. Save the finished
+          // turns, so the next run knows about them.
+          if (
+            result.cancelled &&
+            result.state._currentStep?.type === 'next_step_run_again' &&
+            result.newItems.length >
+              result.state._currentTurnPersistedItemCount &&
+            !sessionPersistence?.tracksLiveInput
+          ) {
+            await saveStreamResultWithCompactionOwnership({
+              runCompaction: false,
+            });
+          }
         } catch (error) {
           // Defer rejection until cleanup without changing which cancellations can resume.
           inputFailure = { error };
@@ -4303,7 +4318,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         } catch (error) {
           if (inputFailure) {
             logger.warn(
-              'Both streamed input persistence and sandbox cleanup failed.',
+              'Both streamed Session persistence and sandbox cleanup failed.',
             );
           } else {
             setRunnerSpanError(
@@ -4323,7 +4338,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             );
             await Promise.reject(inputFailure.error);
           } else {
-            logger.debug('Failed to persist streamed input after a run error.');
+            logger.debug(
+              'Failed to persist streamed Session items after a run error.',
+            );
           }
         }
       } finally {
