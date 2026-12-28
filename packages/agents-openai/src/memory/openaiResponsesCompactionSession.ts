@@ -59,8 +59,9 @@ export type OpenAIResponsesCompactionDecisionContext = {
    */
   compactionCandidateItems: AgentInputItem[];
   /**
-   * All stored items retrieved from the underlying session, if available.
-   * The array must not be mutated.
+   * All stored items retrieved from the underlying session, if available. Automatic compaction
+   * leaves out the user messages retained before the latest compaction item, because it would
+   * keep them as they are. The array must not be mutated.
    */
   sessionItems: AgentInputItem[];
 };
@@ -107,8 +108,9 @@ export type OpenAIResponsesCompactionSessionOptions = {
    *
    * Snapshot reads request at most this many items plus one overflow item. When the runner
    * replays users from a still-active compaction window, it skips automatic compaction if the
-   * stored history covered by the model input and response already exceeds the budget.
-   * Otherwise, an oversized rollback snapshot throws a `UserError`, including for manual and
+   * stored history covered by the model input and response already exceeds the budget. The same
+   * applies when users retained by an earlier compaction bring the stored history over the budget.
+   * They accumulate, so automatic compaction then stays off. Otherwise, an oversized rollback snapshot throws a `UserError`, including for manual and
    * forced calls. The session checks the snapshot before the compaction API call and refreshes
    * it before replacing history.
    *
@@ -128,12 +130,11 @@ export type OpenAIResponsesCompactionSessionOptions = {
    * followed by the latest compaction item. A pop, clear, uncertain write, or
    * later compaction item ends replay of that window. Session and model input
    * filters, server-managed history, handoffs, and resumes keep their usual
-   * input selection. Replay can increase token usage and allow automatic
-   * compaction to run again. If the replayed window is still active and the
-   * stored history covered by the model input and response already exceeds
-   * `maxRollbackItems`, the session skips automatic compaction and keeps the
-   * saved history. Other compaction errors can still surface after the answer
-   * has been saved.
+   * input selection. Replay can increase token usage. If the replayed window
+   * is still active and the stored history covered by the model input and
+   * response already exceeds `maxRollbackItems`, the session skips automatic
+   * compaction and keeps the saved history. Other compaction errors can still
+   * surface after the answer has been saved.
    */
   replayRetainedUserMessages?: boolean;
   /**
@@ -156,7 +157,10 @@ export type OpenAIResponsesCompactionSessionOptions = {
  * This session is intended to be passed to `run()` so the runner can automatically supply the
  * latest `responseId` and invoke compaction after each completed turn is persisted.
  * Automatic compaction skips history that is not fully covered by the latest successful model
- * input and response. It waits for function, apply_patch and computer results, local shell
+ * input and response. User messages retained before the latest compaction item do not count as
+ * uncovered. They stay stored, and the compaction request covers only the items after them,
+ * unless replay included them in the model input.
+ * It waits for function, apply_patch and computer results, local shell
  * approvals and hosted MCP approval responses. When shell, apply_patch or computer pauses,
  * the session stores a private pairing ID in the call and result's providerData. Replay strips
  * it before passing history to the model. Unmarked shell calls keep their previous behavior.
@@ -244,6 +248,7 @@ export class OpenAIResponsesCompactionSession
         return null;
       }
       let automaticInput: AgentInputItem[] | undefined;
+      let retainedUsers: AgentInputItem[] = [];
       let completeApprovalGroups = true;
       if (ownership !== undefined) {
         if (!modelExchange) return null;
@@ -263,7 +268,7 @@ export class OpenAIResponsesCompactionSession
         )
           return null;
         // An explicit finite limit avoids mistaking a backend's default window for all history.
-        const history = await this.underlyingSession.getItems(
+        let history = await this.underlyingSession.getItems(
           modelExchange.items.length + 1,
         );
         automaticInput = getModelVisibleSessionItems(
@@ -271,6 +276,30 @@ export class OpenAIResponsesCompactionSession
           history,
           modelExchange,
         );
+        if (
+          !automaticInput &&
+          history.slice(1).some(({ type }) => type === 'compaction')
+        ) {
+          // Local model input starts at the latest compaction item, so the exchange cannot cover
+          // the user messages retained before it. Set them aside and match the rest.
+          const budget = this.maxRollbackItems ?? Number.MAX_SAFE_INTEGER - 1;
+          history = await this.underlyingSession.getItems(budget + 1);
+          if (history.length > budget) {
+            logger.debug('skip: stored history exceeds maxRollbackItems');
+            return null;
+          }
+          const marker = history.findIndex(
+            (item) => !(item.type === 'message' && item.role === 'user'),
+          );
+          if (history[marker]?.type === 'compaction') {
+            retainedUsers = history.slice(0, marker);
+            automaticInput = getModelVisibleSessionItems(
+              this,
+              history.slice(marker),
+              modelExchange,
+            );
+          }
+        }
         if (!automaticInput || automaticInput.length === 0) {
           logger.debug(
             'skip: stored history is not covered by the successful model exchange',
@@ -280,7 +309,9 @@ export class OpenAIResponsesCompactionSession
         // Read the approval marker from storage. The corresponding model input omits it.
         completeApprovalGroups = hasCompleteApprovalGroups(
           automaticInput,
-          (index) => getCompactionApprovalMarker(history[index])?.id,
+          (index) =>
+            getCompactionApprovalMarker(history[retainedUsers.length + index])
+              ?.id,
         );
         // Keep decisions tied to the actual complete snapshot, not a stale candidate cache.
         this.sessionItems = history;
@@ -288,16 +319,22 @@ export class OpenAIResponsesCompactionSession
         this.responseId = modelExchange.responseId;
         args = { ...args, responseId: modelExchange.responseId };
       }
-      const result = await this.runCompactionOperation(
-        args,
-        automaticInput,
-        completeApprovalGroups,
-        modelExchange?.replayedRetainedUsers,
-      );
-      if (result && ownership) {
-        this.compactionOwnership.set(ownership, this.mutationGeneration);
+      try {
+        const result = await this.runCompactionOperation(
+          args,
+          automaticInput,
+          completeApprovalGroups,
+          modelExchange?.replayedRetainedUsers,
+          retainedUsers,
+        );
+        if (result && ownership) {
+          this.compactionOwnership.set(ownership, this.mutationGeneration);
+        }
+        return result;
+      } finally {
+        // A later manual call replaces all history, and this response chain lacks these users.
+        if (retainedUsers.length > 0) this.responseId = undefined;
       }
-      return result;
     });
   }
 
@@ -306,6 +343,7 @@ export class OpenAIResponsesCompactionSession
     automaticInput?: AgentInputItem[],
     completeApprovalGroups = true,
     replayedRetainedUsers = false,
+    retainedUsers: AgentInputItem[] = [],
   ): Promise<OpenAIResponsesCompactionResult | null> {
     this.responseId = args.responseId ?? this.responseId ?? undefined;
     if (args.store !== undefined) {
@@ -344,7 +382,9 @@ export class OpenAIResponsesCompactionSession
             responseId: this.responseId,
             compactionMode: resolvedMode,
             compactionCandidateItems: structuredClone(compactionCandidateItems),
-            sessionItems: structuredClone(sessionItems),
+            sessionItems: structuredClone(
+              sessionItems.slice(retainedUsers.length),
+            ),
           });
     if (!shouldTriggerCompaction) {
       logger.debug('skip: decision hook %o', {
@@ -412,7 +452,10 @@ export class OpenAIResponsesCompactionSession
 
     const compacted = await this.client.responses.compact(compactRequest);
 
-    const outputItems = normalizeCompactionOutputItems(compacted.output ?? []);
+    const outputItems = [
+      ...retainedUsers,
+      ...normalizeCompactionOutputItems(compacted.output ?? []),
+    ];
     if (
       outputItems.some(
         (item) => item.type === 'configuration_update' && item.reasoning,

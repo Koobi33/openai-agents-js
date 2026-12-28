@@ -995,6 +995,192 @@ describe('Standalone compaction replay', () => {
   });
 });
 
+describe('Runner compaction after an earlier compaction', () => {
+  const questions = [1, 2, 3, 4, 5, 6].map((n) => `question ${n}`);
+  const asked = (items: any): string[] =>
+    items
+      .filter(({ role }: any) => role === 'user')
+      .map(({ content }: any) =>
+        typeof content === 'string' ? content : content[0].text,
+      );
+
+  function setupRepeated(
+    options: Partial<
+      ConstructorParameters<typeof OpenAIResponsesCompactionSession>[0]
+    > = {},
+  ) {
+    const model = new ScriptedModel(
+      questions.map((_, index) => [assistantMessage(`answer ${index + 1}`)]),
+    );
+    const compactions: { turn: number; mode: string; asked: string[] }[] = [];
+    // Like the API, keep the user messages of the request or its response chain, add one marker.
+    const compact = vi.fn(async ({ input, previous_response_id }: any) => {
+      const turn = model.calls.length;
+      const window =
+        input ??
+        model.calls[Number(previous_response_id.split('-').at(-1)) - 1].request
+          .input;
+      const mode = input ? 'input' : 'previous_response_id';
+      compactions.push({ turn, mode, asked: asked(window) });
+      return {
+        output: [
+          ...asked(window).map((text) => ({
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text }],
+          })),
+          {
+            type: 'compaction',
+            id: `cmp_${turn}`,
+            encrypted_content: 'opaque',
+          },
+        ],
+      };
+    });
+    const underlyingSession = new MemorySession();
+    const newSession = () =>
+      new OpenAIResponsesCompactionSession({
+        underlyingSession,
+        client: { responses: { compact } } as any,
+        shouldTriggerCompaction: ({ compactionCandidateItems }) =>
+          compactionCandidateItems.length >= 2,
+        ...options,
+      });
+    const agent = new Agent({ name: 'chat', model });
+    const runner = new Runner({ tracingDisabled: true });
+    return {
+      newSession,
+      underlyingSession,
+      agent,
+      runner,
+      compact,
+      compactions,
+    };
+  }
+
+  it.each([
+    ['auto', true, false, 'previous_response_id'],
+    ['auto', false, true, 'input'],
+    ['input', true, false, 'input'],
+    ['previous_response_id', true, true, 'previous_response_id'],
+  ] as const)(
+    'compacts only the new turns and keeps every question (mode=%s, store=%s, stream=%s)',
+    async (compactionMode, store, stream, mode) => {
+      const { newSession, agent, runner, compactions } = setupRepeated({
+        compactionMode,
+      });
+      agent.modelSettings = { store };
+      for (const question of questions) {
+        const session = newSession();
+        const result = stream
+          ? await runner.run(agent, question, { session, stream: true })
+          : await runner.run(agent, question, { session });
+        if ('completed' in result) await result.completed;
+      }
+      expect(compactions).toEqual([
+        { turn: 2, mode, asked: questions.slice(0, 2) },
+        { turn: 4, mode, asked: questions.slice(2, 4) },
+        { turn: 6, mode, asked: questions.slice(4, 6) },
+      ]);
+      const items = await newSession().getItems();
+      expect(asked(items)).toEqual(questions);
+      expect(items).toHaveLength(questions.length + 1);
+      expect(items.at(-1)).toMatchObject({ type: 'compaction', id: 'cmp_6' });
+    },
+  );
+
+  it('waits when a filter hides history written after the latest compaction', async () => {
+    const { newSession, agent, runner, compactions } = setupRepeated();
+    const session = newSession();
+    for (const [index, question] of questions.entries()) {
+      await runner.run(agent, question, {
+        session,
+        callModelInputFilter: ({ modelData }) =>
+          index === 3
+            ? { ...modelData, input: modelData.input.slice(-1) }
+            : modelData,
+      });
+    }
+    expect(compactions.map(({ turn }) => turn)).toEqual([2, 5]);
+    expect(asked(await session.getItems())).toEqual(questions);
+  });
+
+  it('waits when more than user messages precede the latest compaction', async () => {
+    const { newSession, underlyingSession, agent, runner, compact } =
+      setupRepeated();
+    const earlier: AgentInputItem[] = [
+      user('imported question'),
+      assistantMessage('imported answer'),
+      { type: 'compaction', id: 'cmp_0', encrypted_content: 'opaque' },
+    ];
+    await underlyingSession.addItems(earlier);
+    const session = newSession();
+    for (const question of questions)
+      await runner.run(agent, question, { session });
+    expect(compact).not.toHaveBeenCalled();
+    expect((await session.getItems()).slice(0, 3)).toEqual(earlier);
+  });
+
+  it('gives the decision hook only the items that compaction would replace', async () => {
+    const seen: number[] = [];
+    const { newSession, agent, runner, compactions } = setupRepeated({
+      shouldTriggerCompaction: ({ sessionItems }) => {
+        seen.push(sessionItems.length);
+        return sessionItems.length >= 4;
+      },
+    });
+    const session = newSession();
+    for (const question of questions)
+      await runner.run(agent, question, { session });
+    // From turn 3 on: the compaction item, then two items for each new turn.
+    expect(seen).toEqual([2, 4, 3, 5, 3, 5]);
+    expect(compactions.map(({ turn }) => turn)).toEqual([2, 4, 6]);
+  });
+
+  it.each(['declined', 'failed', 'succeeded'] as const)(
+    'keeps retained questions in a manual compaction after a %s automatic one',
+    async (outcome) => {
+      let trigger = true;
+      const { newSession, agent, runner, compact } = setupRepeated({
+        shouldTriggerCompaction: () => trigger,
+      });
+      const session = newSession();
+      await runner.run(agent, questions[0], { session });
+      if (outcome === 'failed') {
+        compact.mockRejectedValueOnce(new Error('compaction unavailable'));
+        await expect(
+          runner.run(agent, questions[1], { session }),
+        ).rejects.toThrow('compaction unavailable');
+      } else {
+        trigger = outcome === 'succeeded';
+        await runner.run(agent, questions[1], { session });
+      }
+      await session.runCompaction({ force: true });
+      expect(asked(await session.getItems())).toEqual(questions.slice(0, 2));
+    },
+  );
+
+  it.each([
+    { maxRollbackItems: 6, turns: [2] },
+    { maxRollbackItems: 7, turns: [2, 4] },
+  ])(
+    'returns the answer when retained history exceeds a rollback budget of $maxRollbackItems',
+    async ({ maxRollbackItems, turns }) => {
+      const { newSession, underlyingSession, agent, runner, compactions } =
+        setupRepeated({ maxRollbackItems });
+      const read = vi.spyOn(underlyingSession, 'getItems');
+      const session = newSession();
+      for (const [index, question] of questions.entries()) {
+        const result = await runner.run(agent, question, { session });
+        expect(result.finalOutput).toBe(`answer ${index + 1}`);
+      }
+      expect(compactions.map(({ turn }) => turn)).toEqual(turns);
+      expect(read).not.toHaveBeenCalledWith(Number.MAX_SAFE_INTEGER);
+      expect(asked(await session.getItems())).toEqual(questions);
+    },
+  );
+});
+
 describe('Runner compaction model visibility', () => {
   it('retains a function call until a later exchange covers its result', async () => {
     const { session, runner, compact, compacted } = setup();
@@ -1173,6 +1359,18 @@ describe('Runner compaction model visibility', () => {
       model: new ScriptedModel([[assistantMessage('later')]]),
       modelSettings: { store: false },
     });
+
+  it('waits for a paused shell call stored after retained users', async () => {
+    const { session, runner, compact } = setup(
+      new MemorySession({ initialItems: [user('earlier'), marker] }),
+    );
+    const paused = await runner.run(localShell(shellCall('call-1')), 'hello', {
+      session,
+    });
+    expect(paused.interruptions).toHaveLength(1);
+    await runner.run(otherAgent(), 'another turn', { session });
+    expect(compact).not.toHaveBeenCalled();
+  });
 
   it('keeps a paused shell call after rolling back a failed history replacement', async () => {
     class FailReplacement extends MemorySession {
