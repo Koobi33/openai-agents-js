@@ -110,9 +110,9 @@ export type OpenAIResponsesCompactionSessionOptions = {
    * replays users from a still-active compaction window, it skips automatic compaction if the
    * stored history covered by the model input and response already exceeds the budget. The same
    * applies when users retained by an earlier compaction bring the stored history over the budget.
-   * They accumulate, so automatic compaction then stays off. Otherwise, an oversized rollback snapshot throws a `UserError`, including for manual and
-   * forced calls. The session checks the snapshot before the compaction API call and refreshes
-   * it before replacing history.
+   * They accumulate, so automatic compaction then stays off. Otherwise, an oversized rollback
+   * snapshot throws a `UserError`, including for manual and forced calls. The session checks the
+   * snapshot before the compaction API call and refreshes it before replacing history.
    *
    * This does not limit bytes, tokens, stored history, model input, or ordinary candidate reads.
    * Underlying retrieval defaults remain independent of this budget.
@@ -160,7 +160,7 @@ export type OpenAIResponsesCompactionSessionOptions = {
  * input and response. User messages retained before the latest compaction item do not count as
  * uncovered. They stay stored, and the compaction request covers only the items after them,
  * unless replay included them in the model input.
- * It waits for function, apply_patch and computer results, local shell
+ * Automatic compaction waits for function, apply_patch and computer results, local shell
  * approvals and hosted MCP approval responses. When shell, apply_patch or computer pauses,
  * the session stores a private pairing ID in the call and result's providerData. Replay strips
  * it before passing history to the model. Unmarked shell calls keep their previous behavior.
