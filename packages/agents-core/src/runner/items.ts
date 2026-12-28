@@ -100,7 +100,7 @@ export function removeAgentInputFromPool(
   return true;
 }
 
-function getAgentInputItemDeduplicationKey(
+export function getAgentInputItemDeduplicationKey(
   item: AgentInputItem,
 ): string | undefined {
   if (!item || typeof item !== 'object') {

@@ -16,6 +16,7 @@ import {
 import { toUint8ArrayFromBinary } from '../utils/binary';
 import {
   deduplicateAgentInputItemsPreferringLatest,
+  getAgentInputItemDeduplicationKey,
   stripReasoningItemIdForPolicy,
 } from './items';
 import {
@@ -521,4 +522,42 @@ export function rebaseSessionHandoff(
     if (saved.has(source)) count++;
   }
   state._currentTurnPersistedItemCount = count;
+}
+
+// Without live input a filter can return any list, and the next write only
+// appends. Start it after the last saved entry, or its copy, that comes before
+// the first unsaved one. New entries before it are not saved.
+export function recountSessionHandoff(
+  state: RunState<any, any>,
+  retained: RunItem[],
+) {
+  const persisted = state._currentTurnPersistedItemCount;
+  const key = (item: RunItem) => {
+    if (item instanceof RunInputItem) return item.inputId;
+    if (item.type === 'message_output_item' && item.rawItem.id) {
+      return item.rawItem.id;
+    }
+    return getAgentInputItemDeduplicationKey(item.rawItem) ?? item.rawItem;
+  };
+  // Look for copies only of items that the filter dropped. A provider can reuse
+  // an ID, so one with items on both sides of the boundary proves nothing.
+  const kept = new Set(retained);
+  const isSaved = new Map<unknown, boolean | undefined>();
+  for (const [index, item] of state._generatedItems.entries()) {
+    const id = kept.has(item) ? item : key(item);
+    const saved = index < persisted;
+    const mixed = isSaved.has(id) && isSaved.get(id) !== saved;
+    isSaved.set(id, mixed ? undefined : saved);
+  }
+
+  let count = 0;
+  for (const [index, item] of retained.entries()) {
+    const saved = isSaved.get(isSaved.has(item) ? item : key(item));
+    if (saved === false) break;
+    if (saved) count = index + 1;
+  }
+  state._currentTurnPersistedItemCount = count;
+  if (state._currentTurnSessionWriteCompactedItemCount !== count) {
+    state._currentTurnSessionWriteCompactedItemCount = undefined;
+  }
 }
