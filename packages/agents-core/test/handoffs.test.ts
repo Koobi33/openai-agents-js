@@ -1,10 +1,18 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
 import {
   Agent,
   run,
+  RunState,
   setDefaultModelProvider,
   setTracingDisabled,
+  tool,
 } from '../src/index';
+import {
+  assistantMessage,
+  functionCall,
+  modelStreamResponder,
+  ScriptedModel,
+} from '../src/testing';
 import { z } from 'zod';
 import { ScriptedModelProvider } from './stubs';
 import { getTransferMessage, handoff } from '../src/handoff';
@@ -231,4 +239,186 @@ describe('Agent + handoffs', () => {
       'italian_agent',
     ]);
   });
+
+  it.each([
+    ['local history', undefined],
+    ['a server conversation', 'conv_1'],
+  ])(
+    'restores a run stopped before the handoff target answers, with %s',
+    async (_history, conversationId) => {
+      const stop = new AbortController();
+      const targetModel = new ScriptedModel([
+        modelStreamResponder(async ({ request }) => {
+          stop.abort();
+          request.signal?.throwIfAborted();
+          return [];
+        }),
+        [assistantMessage('done')],
+      ]);
+      const target = new Agent({ name: 'Target', model: targetModel });
+      const lookup = vi.fn(async () => 'found');
+      const source = new Agent({
+        name: 'Source',
+        model: new ScriptedModel([
+          [
+            functionCall('lookup', '{}', { callId: 'lookup' }),
+            functionCall('transfer_to_Target', '{}', { callId: 'transfer' }),
+          ],
+        ]),
+        tools: [
+          tool({
+            name: 'lookup',
+            description: 'lookup',
+            parameters: z.object({}),
+            execute: lookup,
+          }),
+        ],
+        handoffs: [target],
+      });
+      const stopped = await run(source, 'hi', {
+        stream: true,
+        signal: stop.signal,
+        conversationId,
+      });
+      await stopped.completed;
+
+      const state = await RunState.fromString(source, stopped.state.toString());
+      const resumed = await run(source, state);
+
+      expect(resumed.finalOutput).toBe('done');
+      expect(resumed.lastAgent).toBe(target);
+      expect(lookup).toHaveBeenCalledOnce();
+      const [first, second] = targetModel.calls;
+      expect(second.request.input).toEqual(first.request.input);
+    },
+  );
+
+  it('restores a server conversation that owes output for an ignored handoff', async () => {
+    const targetModel = new ScriptedModel([
+      [assistantMessage('done')],
+      [assistantMessage('done')],
+    ]);
+    const target = new Agent({ name: 'Target', model: targetModel });
+    const lookup = tool({
+      name: 'lookup',
+      description: 'lookup',
+      parameters: z.object({}),
+      deferLoading: true,
+      execute: async () => 'found',
+    });
+    let isEnabled = true;
+    const once = tool({
+      name: 'once',
+      description: 'once',
+      parameters: z.object({}),
+      isEnabled: () => isEnabled,
+      execute: async () => {
+        isEnabled = false;
+        return 'done';
+      },
+    });
+    const providerData = { execution: 'server', call_id: null };
+    const source = new Agent({
+      name: 'Source',
+      model: new ScriptedModel([
+        [
+          {
+            type: 'tool_search_call',
+            status: 'completed',
+            arguments: { paths: ['lookup'] },
+            providerData,
+          },
+          {
+            type: 'tool_search_output',
+            status: 'completed',
+            tools: [
+              {
+                type: 'function',
+                name: 'lookup',
+                description: 'lookup',
+                parameters: lookup.parameters,
+                strict: true,
+                defer_loading: true,
+              },
+            ],
+            providerData,
+          },
+          functionCall('lookup', '{}', { callId: 'lookup' }),
+          functionCall('once', '{}', { callId: 'once' }),
+          functionCall('transfer_to_Target', '{}', { callId: 'transfer' }),
+          functionCall('transfer_to_Other', '{}', { callId: 'ignored' }),
+        ],
+      ]),
+      tools: [
+        lookup,
+        once,
+        {
+          type: 'hosted_tool',
+          name: 'tool_search',
+          providerData: { type: 'tool_search', execution: 'server' },
+        },
+      ],
+      handoffs: [target, new Agent({ name: 'Other' })],
+    });
+    const { state } = await run(source, 'hi', {
+      conversationId: 'conv_1',
+      maxTurns: 1,
+    }).catch((error) => error);
+    const saved = state.toString();
+
+    await run(source, state, { maxTurns: 2 });
+    await run(source, await RunState.fromString(source, saved), {
+      maxTurns: 2,
+    });
+
+    const [live, restored] = targetModel.calls;
+    expect(live.request.input).toContainEqual(
+      expect.objectContaining({
+        type: 'function_call_result',
+        callId: 'ignored',
+      }),
+    );
+    expect(restored.request.input).toEqual(live.request.input);
+  });
+
+  it.each([
+    ['local history', undefined],
+    ['a server conversation', 'conv_1'],
+  ])(
+    'restores a finished handoff that has since been disabled, with %s',
+    async (_history, conversationId) => {
+      let isEnabled = true;
+      const target = new Agent({
+        name: 'Target',
+        model: new ScriptedModel([[assistantMessage('done')]]),
+      });
+      const source = new Agent({
+        name: 'Source',
+        model: new ScriptedModel([
+          [functionCall('transfer_to_Target', '{}', { callId: 'transfer' })],
+        ]),
+        handoffs: [
+          handoff(target, {
+            isEnabled: () => isEnabled,
+            onHandoff: () => {
+              isEnabled = false;
+            },
+          }),
+        ],
+      });
+      const { state } = await run(source, 'hi', {
+        conversationId,
+        maxTurns: 1,
+      }).catch((error) => error);
+
+      const resumed = await run(
+        source,
+        await RunState.fromString(source, state.toString()),
+        { maxTurns: 2 },
+      );
+
+      expect(resumed.finalOutput).toBe('done');
+      expect(resumed.lastAgent).toBe(target);
+    },
+  );
 });

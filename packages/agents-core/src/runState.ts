@@ -3611,16 +3611,16 @@ export class RunState<TContext, TAgent extends Agent<any, any>> {
    * Switches the active agent handling the run.
    */
   public setCurrentAgent(agent: TAgent): void {
-    // Cancellation can end the loop before the new agent starts. A protected
-    // local checkpoint must never resolve the source plan against the target.
-    // Server-managed history still needs the plan for ignored handoff outputs.
+    // The handoff completed the source agent's response. Restoring its plan would
+    // look for source tools and handoffs that may no longer be enabled. Only
+    // server-managed history still needs it, for ignored handoff outputs.
     if (
-      this._requiresHandoffInputGuardrails &&
       this._currentStep?.type === 'next_step_handoff' &&
-      !getServerConversationOwner(
-        this._conversationId,
-        this._previousResponseId,
-      )
+      ((this._lastProcessedResponse?.handoffs.length ?? 0) < 2 ||
+        !getServerConversationOwner(
+          this._conversationId,
+          this._previousResponseId,
+        ))
     ) {
       this._lastProcessedResponse = undefined;
     }
@@ -6076,7 +6076,11 @@ function assertUnambiguousFunctionCallIds<
     Map<string, ProcessedFunctionCallIdentity>
   >();
   if (serializedProcessedResponse) {
-    const agent = state._currentAgent as Agent<any, any>;
+    const agent = getProcessedResponseAgent(
+      state,
+      serializedProcessedResponse,
+      agentMap,
+    );
     const processedCallsById = new Map<string, ProcessedFunctionCallIdentity>();
     for (const functionCall of serializedProcessedResponse.functions) {
       const toolCall = functionCall.toolCall as protocol.FunctionCallItem;
@@ -6515,8 +6519,13 @@ async function rehydrateToolSearchRuntimeTools<
       (item) => item.agent as Agent<TContext, any>,
     ),
   );
+  const responseAgent = getProcessedResponseAgent(
+    state,
+    options.serializedProcessedResponse,
+    options.agentMap,
+  );
   if (options.serializedProcessedResponse) {
-    agentsToPrepare.add(state._currentAgent as Agent<TContext, any>);
+    agentsToPrepare.add(responseAgent);
   }
   if (options.prepareCurrentAgentForLegacyApprovals) {
     agentsToPrepare.add(state._currentAgent as Agent<TContext, any>);
@@ -6586,8 +6595,7 @@ async function rehydrateToolSearchRuntimeTools<
     schemaVersionSupportsV116State(options.schemaVersion) &&
     options.serializedProcessedResponse
   ) {
-    const currentAgent = state._currentAgent as Agent<TContext, any>;
-    const currentSnapshot = capabilitySnapshotsByAgent.get(currentAgent)!;
+    const responseSnapshot = capabilitySnapshotsByAgent.get(responseAgent)!;
     for (const serializedHandoff of options.serializedProcessedResponse
       .handoffs) {
       if (!serializedHandoff.targetAgent) {
@@ -6599,7 +6607,7 @@ async function rehydrateToolSearchRuntimeTools<
         serializedHandoff.targetAgent,
         options.agentMap,
       );
-      const handoff = currentSnapshot.handoffMap.get(
+      const handoff = responseSnapshot.handoffMap.get(
         serializedHandoff.handoff.toolName,
       );
       if (!handoff || handoff.agent !== targetAgent) {
@@ -8357,8 +8365,8 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         Object.keys(stateJson.context.approvals).length > 0,
     },
   );
-  const currentCapabilitySnapshot = capabilitySnapshotsByAgent.get(
-    state._currentAgent as Agent<TContext, any>,
+  const responseCapabilitySnapshot = capabilitySnapshotsByAgent.get(
+    getProcessedResponseAgent(state, stateJson.lastProcessedResponse, agentMap),
   );
   state._lastProcessedResponse = stateJson.lastProcessedResponse
     ? await deserializeProcessedResponse(
@@ -8366,10 +8374,10 @@ async function buildRunStateFromJson<TContext, TAgent extends Agent<any, any>>(
         state,
         stateJson.lastProcessedResponse,
         {
-          executionTools: currentCapabilitySnapshot!.availableTools,
-          executionHandoffs: currentCapabilitySnapshot!.handoffs,
+          executionTools: responseCapabilitySnapshot!.availableTools,
+          executionHandoffs: responseCapabilitySnapshot!.handoffs,
           executionFunctionToolsByCallId:
-            currentCapabilitySnapshot!.functionToolsByCallId,
+            responseCapabilitySnapshot!.functionToolsByCallId,
         },
       )
     : undefined;
@@ -10531,6 +10539,24 @@ function unresolvedFunctionTool<TContext>(
   };
 }
 
+/**
+ * Returns the agent that produced the saved response. A handoff makes its target
+ * current before the target answers, so this can differ from the current agent.
+ */
+function getProcessedResponseAgent(
+  state: RunState<any, any>,
+  processedResponse:
+    z.infer<typeof serializedProcessedResponseSchema> | undefined,
+  agentMap: Map<string, Agent<any, any>>,
+): Agent<any, any> {
+  const handoffCall = processedResponse?.newItems.find(
+    (item) => item.type === 'handoff_call_item',
+  );
+  return handoffCall
+    ? resolveSerializedAgent(handoffCall.agent, agentMap)
+    : state._currentAgent;
+}
+
 async function deserializeProcessedResponse<TContext = UnknownContext>(
   agentMap: Map<string, Agent<any, any>>,
   state: RunState<TContext, Agent<any, any>>,
@@ -10539,7 +10565,11 @@ async function deserializeProcessedResponse<TContext = UnknownContext>(
   >,
   options: DeserializeProcessedResponseOptions<TContext> = {},
 ): Promise<ProcessedResponse<TContext>> {
-  const currentAgent = state._currentAgent;
+  const currentAgent = getProcessedResponseAgent(
+    state,
+    serializedProcessedResponse,
+    agentMap,
+  );
   const allTools = options.executionTools
     ? options.executionTools
     : [

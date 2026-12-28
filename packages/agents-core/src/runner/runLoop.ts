@@ -492,17 +492,6 @@ export async function resumeInterruptedTurn<
       resetCurrentSpan();
       state.setCurrentAgentSpan(undefined);
     }
-    if (
-      !getServerConversationOwner(
-        state._conversationId,
-        state._previousResponseId,
-      )
-    ) {
-      // Local history owns the completed source-agent results. Retaining its execution
-      // plan would try to rehydrate source tools against the target agent on restore.
-      // Server-managed continuation still needs the plan for ignored handoff outputs.
-      state._lastProcessedResponse = undefined;
-    }
     onHandoff?.(state._currentAgent);
   }
 
