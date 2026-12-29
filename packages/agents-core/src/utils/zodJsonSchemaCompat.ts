@@ -1,5 +1,9 @@
 import type { JsonObjectSchema, JsonSchemaDefinitionEntry } from '../types';
 import { UserError } from '../errors';
+import {
+  isStandardSchemaWithJSON,
+  standardSchemaToJsonSchema,
+} from './standardSchema';
 import type { ZodObjectLike } from './zodCompat';
 import {
   readZodDefinition,
@@ -84,6 +88,32 @@ const SIMPLE_TYPE_MAPPING: Record<string, JsonSchemaDefinitionEntry> = {
   number: { type: 'number' },
   boolean: { type: 'boolean' },
 };
+
+// What OpenAI strict mode supports. It rejects a schema that has anything else, such as the `uri`
+// format or a pattern with lookaround, so those constraints stay local.
+const STRICT_CONSTRAINT_KEYWORDS = [
+  'minLength',
+  'maxLength',
+  'multipleOf',
+  'minimum',
+  'maximum',
+  'exclusiveMinimum',
+  'exclusiveMaximum',
+  'minItems',
+  'maxItems',
+];
+const STRICT_STRING_FORMATS = new Set([
+  'date-time',
+  'time',
+  'date',
+  'duration',
+  'email',
+  'hostname',
+  'ipv4',
+  'ipv6',
+  'uuid',
+]);
+const REGEX_LOOKAROUND = /\(\?<?[=!]/;
 
 export function hasJsonSchemaObjectShape(
   value: unknown,
@@ -378,7 +408,7 @@ function convertSchema(
 
   let schema: JsonSchemaDefinitionEntry | undefined;
   if (type in SIMPLE_TYPE_MAPPING) {
-    schema = { ...SIMPLE_TYPE_MAPPING[type] };
+    schema = { ...SIMPLE_TYPE_MAPPING[type], ...readConstraints(unwrapped) };
   } else {
     switch (type) {
       case 'object':
@@ -392,6 +422,9 @@ function convertSchema(
         break;
       case 'array':
         schema = buildArraySchema(def, context);
+        if (schema) {
+          Object.assign(schema, readConstraints(unwrapped));
+        }
         break;
       case 'tuple':
         schema = buildTupleSchema(def, context);
@@ -426,6 +459,38 @@ function convertSchema(
     schema.description = description;
   }
   return schema;
+}
+
+// Zod 4.2 and later describe their own checks through Standard JSON Schema.
+function readConstraints(value: unknown): Record<string, unknown> {
+  const constraints: Record<string, unknown> = {};
+  if (!isStandardSchemaWithJSON(value)) {
+    return constraints;
+  }
+  let source: Record<string, unknown>;
+  try {
+    source = standardSchemaToJsonSchema(value, 'input');
+  } catch {
+    return constraints;
+  }
+  for (const keyword of STRICT_CONSTRAINT_KEYWORDS) {
+    if (keyword in source) {
+      constraints[keyword] = source[keyword];
+    }
+  }
+  if (
+    typeof source.pattern === 'string' &&
+    !REGEX_LOOKAROUND.test(source.pattern)
+  ) {
+    constraints.pattern = source.pattern;
+  }
+  if (STRICT_STRING_FORMATS.has(source.format as string)) {
+    constraints.format = source.format;
+  }
+  if (source.type === 'integer') {
+    constraints.type = 'integer';
+  }
+  return constraints;
 }
 
 // --- JSON Schema builders -------------------------------------------------

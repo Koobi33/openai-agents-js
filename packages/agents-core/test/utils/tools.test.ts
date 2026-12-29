@@ -142,6 +142,44 @@ describe('utils/tools', () => {
     });
   });
 
+  it('keeps the constraints of every field when one is optional', () => {
+    const properties = (note: z.ZodType) =>
+      getSchemaAndParserFromInputType(
+        z.object({
+          when: z.iso.datetime({ offset: true }),
+          minutes: z.number().int().min(15).max(120),
+          guests: z.array(z.string().min(2)).max(4),
+          address: z.object({ zip: z.string().regex(/^\d{5}$/) }),
+          note,
+        }),
+        'book_visit',
+        { strict: true },
+      ).schema.properties;
+
+    expect(properties(z.string().max(80).optional())).toEqual(
+      properties(z.string().max(80).nullable()),
+    );
+  });
+
+  it('leaves out constraints that strict mode rejects when a field is optional', () => {
+    const { schema, parser } = getSchemaAndParserFromInputType(
+      z.object({
+        link: z.url(),
+        length: z.iso.duration(),
+        note: z.string().optional(),
+      }),
+      'share_clip',
+      { strict: true },
+    );
+
+    expect(schema.properties.link).toEqual({ type: 'string' });
+    expect(schema.properties.length).toEqual({
+      type: 'string',
+      format: 'duration',
+    });
+    expect(() => parser('{"link":"no","length":"PT5M","note":null}')).toThrow();
+  });
+
   it('normalizes nullable optional fields inside strict Zod unions', () => {
     const zodSchema = z.object({
       payload: z.union([
