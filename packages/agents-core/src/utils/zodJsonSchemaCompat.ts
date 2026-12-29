@@ -89,8 +89,8 @@ const SIMPLE_TYPE_MAPPING: Record<string, JsonSchemaDefinitionEntry> = {
   boolean: { type: 'boolean' },
 };
 
-// What OpenAI strict mode supports. It rejects a schema that has anything else, such as the `uri`
-// format or a pattern with lookaround, so those constraints stay local.
+// What strict mode documents as supported. The API rejects other formats (such as `uri`) and
+// lookaround in a pattern, so those constraints stay local.
 const STRICT_CONSTRAINT_KEYWORDS = [
   'minLength',
   'maxLength',
@@ -104,7 +104,6 @@ const STRICT_CONSTRAINT_KEYWORDS = [
 ];
 const STRICT_STRING_FORMATS = new Set([
   'date-time',
-  'time',
   'date',
   'duration',
   'email',
@@ -478,14 +477,15 @@ function readConstraints(value: unknown): Record<string, unknown> {
       constraints[keyword] = source[keyword];
     }
   }
-  if (
-    typeof source.pattern === 'string' &&
-    !REGEX_LOOKAROUND.test(source.pattern)
-  ) {
-    constraints.pattern = source.pattern;
-  }
   if (STRICT_STRING_FORMATS.has(source.format as string)) {
     constraints.format = source.format;
+    // A pattern from `.regex()` stays local too: it has lost its flags here.
+    if (
+      typeof source.pattern === 'string' &&
+      !REGEX_LOOKAROUND.test(source.pattern)
+    ) {
+      constraints.pattern = source.pattern;
+    }
   }
   if (source.type === 'integer') {
     constraints.type = 'integer';
@@ -581,9 +581,9 @@ function buildIntersectionSchema(
     !isClosedZodObjectIntersectionOperand(leftSource) ||
     !isClosedZodObjectIntersectionOperand(rightSource)
   ) {
+    context.loweredPrimitiveIntersection = true;
     const mergedPrimitive = mergePrimitiveIntersectionSchemas(left, right);
     if (mergedPrimitive) {
-      context.loweredPrimitiveIntersection = true;
       return mergedPrimitive;
     }
     context.losslessForWholeSchemaFallback = false;

@@ -759,6 +759,10 @@ describe('Tool', () => {
         constrained: z.email(),
       }),
     ],
+    [
+      'constrained Zod v4 string',
+      z.object({ code: z.string().min(2).and(z.string().max(4)) }),
+    ],
   ])(
     'rejects lossy whole-schema %s intersection fallbacks',
     (_, parameters) => {

@@ -148,8 +148,9 @@ describe('utils/tools', () => {
         z.object({
           when: z.iso.datetime({ offset: true }),
           minutes: z.number().int().min(15).max(120),
-          guests: z.array(z.string().min(2)).max(4),
-          address: z.object({ zip: z.string().regex(/^\d{5}$/) }),
+          price: z.number().gt(0).lt(100).multipleOf(0.5),
+          guests: z.array(z.string().min(2)).min(1).max(4),
+          house: z.object({ id: z.uuid(), built: z.iso.date() }),
           note,
         }),
         'book_visit',
@@ -161,10 +162,11 @@ describe('utils/tools', () => {
     );
   });
 
-  it('leaves out constraints that strict mode rejects when a field is optional', () => {
+  it('leaves out constraints that strict mode may reject when a field is optional', () => {
     const { schema, parser } = getSchemaAndParserFromInputType(
       z.object({
         link: z.url(),
+        code: z.string().regex(/^[a-z]{2}-\d+$/i),
         length: z.iso.duration(),
         note: z.string().optional(),
       }),
@@ -173,11 +175,14 @@ describe('utils/tools', () => {
     );
 
     expect(schema.properties.link).toEqual({ type: 'string' });
+    expect(schema.properties.code).toEqual({ type: 'string' });
     expect(schema.properties.length).toEqual({
       type: 'string',
       format: 'duration',
     });
-    expect(() => parser('{"link":"no","length":"PT5M","note":null}')).toThrow();
+    expect(() =>
+      parser('{"link":"no","code":"AB-1","length":"PT5M","note":null}'),
+    ).toThrow();
   });
 
   it('normalizes nullable optional fields inside strict Zod unions', () => {
@@ -273,7 +278,7 @@ describe('utils/tools', () => {
 
   it('convertAgentOutputTypeToSerializable falls back when helper rejects optional fields', () => {
     const zodSchema = z.object({
-      required: z.string(),
+      required: z.string().min(1),
       optional: z.number().optional(),
     });
     const res = convertAgentOutputTypeToSerializable(zodSchema);
@@ -284,7 +289,7 @@ describe('utils/tools', () => {
       schema: {
         type: 'object',
         properties: {
-          required: { type: 'string' },
+          required: { type: 'string', minLength: 1 },
           optional: { type: 'number' },
         },
         required: ['required'],
