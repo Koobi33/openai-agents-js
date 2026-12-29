@@ -28,6 +28,7 @@ import { RunAgentUpdatedStreamEvent } from './events';
 import {
   AgentsError,
   SystemError,
+  MaxTurnsExceededError,
   ModelBehaviorError,
   ModelTimeoutError,
   UserError,
@@ -126,7 +127,6 @@ import {
   getSessionCompactionState,
   getMixedTurnSessionWrite,
   hasPendingStreamInput,
-  hasUnpersistedToolExecution,
   bindRunSessionState,
   bindCheckpointSession,
   prepareSessionCompactionExchange,
@@ -2806,6 +2806,25 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             throw finalizationError;
           }
         }
+        // The limit stops a run between turns, after its tools have acted.
+        if (
+          err instanceof MaxTurnsExceededError &&
+          state._modelResponses.length > 0 &&
+          !state.checkpointReason &&
+          !sessionPersistence?.tracksLiveInput &&
+          // A resumed run may have saved its last turn already.
+          (!isResumedState ||
+            state._generatedItems.length > state._currentTurnPersistedItemCount)
+        ) {
+          try {
+            await persistNonStreamingResult(
+              new RunResult<TContext, TAgent>(state),
+              { runCompaction: false },
+            );
+          } catch {
+            logger.debug('Failed to persist session items after a run error.');
+          }
+        }
         recordNonStreamingError(err);
         throw err;
       } finally {
@@ -4279,14 +4298,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       ) {
         try {
           // A completed tool turn can still be waiting for the next model
-          // response. Save it with its input before publishing cancellation.
+          // response. Save it with its input before publishing cancellation
+          // or the turn limit.
           if (
-            result.cancelled &&
-            !runFailure &&
+            (runFailure
+              ? runFailure.error instanceof MaxTurnsExceededError
+              : result.cancelled) &&
             result.state._currentStep?.type === 'next_step_run_again' &&
             !result.state.checkpointReason &&
             !sessionPersistence?.tracksLiveInput &&
-            hasUnpersistedToolExecution(result)
+            result.newItems.length > result.state._currentTurnPersistedItemCount
           ) {
             await saveStreamResultWithCompactionOwnership({
               runCompaction: false,

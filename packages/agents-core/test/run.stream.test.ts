@@ -5056,6 +5056,219 @@ describe('Runner.run (streaming)', () => {
     });
   });
 
+  describe('reaching maxTurns with a Session', () => {
+    const saved = [
+      { role: 'user', content: 'Restart checkout' },
+      { type: 'function_call', callId: 'restart-1' },
+      { type: 'function_call_result', callId: 'restart-1' },
+    ];
+
+    async function reachLimit(
+      session: Session,
+      stream: boolean,
+      laterTurns: ScriptedModelInput[] = [],
+    ) {
+      const execute = vi.fn(async () => 'restarted');
+      const model = new ScriptedModel([
+        [functionCall('restart', {}, { callId: 'restart-1' })],
+        ...laterTurns,
+        [assistantMessage('Done')],
+      ]);
+      const agent = new Agent({
+        name: 'Operator',
+        model,
+        tools: [
+          tool({
+            name: 'restart',
+            description: 'Restart checkout.',
+            parameters: z.object({}),
+            execute,
+          }),
+        ],
+      });
+      const error = await (async () => {
+        const options = { session, maxTurns: 1 + laterTurns.length };
+        if (!stream) return await run(agent, 'Restart checkout', options);
+        const result = await run(agent, 'Restart checkout', {
+          ...options,
+          stream: true,
+        });
+        await result.completed;
+      })().catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(MaxTurnsExceededError);
+      const state = (error as MaxTurnsExceededError).state as RunState<
+        undefined,
+        typeof agent
+      >;
+      return { agent, model, execute, state };
+    }
+
+    it.each(
+      [false, true].flatMap((stream) =>
+        ['fresh', 'live', 'restored'].map((next) => ({ stream, next })),
+      ),
+    )(
+      'keeps finished turns once (stream: $stream, next run: $next)',
+      async ({ stream, next }) => {
+        const session = new MemorySession();
+        const { agent, model, execute, state } = await reachLimit(
+          session,
+          stream,
+        );
+        expect(await session.getItems()).toMatchObject(saved);
+
+        const input =
+          next === 'fresh'
+            ? 'Continue'
+            : next === 'live'
+              ? state
+              : await RunState.fromString<undefined, typeof agent>(
+                  agent,
+                  state.toString(),
+                );
+        await run(agent, input, { session, maxTurns: 2 });
+
+        const expected =
+          next === 'fresh'
+            ? [...saved, { role: 'user', content: 'Continue' }]
+            : saved;
+        expect(model.calls[1].request.input).toMatchObject(expected);
+        expect(await session.getItems()).toMatchObject([
+          ...expected,
+          { role: 'assistant' },
+        ]);
+        expect(execute).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each([false, true])(
+      'leaves reasoning without a following item to the next turn (stream: %s)',
+      async (stream) => {
+        const session = new MemorySession();
+        const { agent, state } = await reachLimit(session, stream, [
+          [{ type: 'reasoning', id: 'rs-1', content: [] }],
+        ]);
+        expect(await session.getItems()).toMatchObject(saved);
+        expect(await session.getItems()).toHaveLength(saved.length);
+
+        await run(agent, state, { session, maxTurns: 3 });
+        expect(await session.getItems()).toMatchObject([
+          ...saved,
+          { type: 'reasoning', id: 'rs-1' },
+          { role: 'assistant' },
+        ]);
+      },
+    );
+
+    it('saves the input once when a guarded approval resumes into the limit', async () => {
+      const agent = new Agent({
+        name: 'Operator',
+        model: new ScriptedModel([
+          [
+            functionCall('check', {}, { callId: 'check-1' }),
+            functionCall('restart', {}, { callId: 'restart-1' }),
+          ],
+        ]),
+        tools: ['check', 'restart'].map((name) =>
+          tool({
+            name,
+            description: name,
+            parameters: z.object({}),
+            needsApproval: name === 'restart',
+            execute: async () => 'ok',
+          }),
+        ),
+        toolUseBehavior: { stopAtToolNames: ['finish'] },
+        outputGuardrails: [
+          {
+            name: 'allow',
+            execute: async () => ({ tripwireTriggered: false, outputInfo: {} }),
+          },
+        ],
+      });
+      const session = new MemorySession();
+      const paused = await run(agent, 'Restart checkout', {
+        session,
+        maxTurns: 1,
+      });
+      paused.state.approve(paused.interruptions[0]);
+      await expect(run(agent, paused.state, { session })).rejects.toThrow(
+        MaxTurnsExceededError,
+      );
+      expect(await session.getItems()).toMatchObject([
+        { role: 'user', content: 'Restart checkout' },
+        { type: 'function_call', callId: 'check-1' },
+        { type: 'function_call', callId: 'restart-1' },
+        { type: 'function_call_result', callId: 'check-1' },
+        { type: 'function_call_result', callId: 'restart-1' },
+      ]);
+    });
+
+    it('recovers a streamed write that was not acknowledged', async () => {
+      const session = new UncertainAppendSession();
+      session.failNextAppend('after');
+      const { agent, state } = await reachLimit(session, true);
+      await run(agent, state, { session, maxTurns: 2 });
+      expect(await session.getItems()).toMatchObject([
+        ...saved,
+        { role: 'assistant' },
+      ]);
+    });
+
+    it('keeps the non-streamed state serializable when the write fails', async () => {
+      const session = new UncertainAppendSession();
+      session.failNextAppend('before');
+      const { agent, execute, state } = await reachLimit(session, false);
+      const restored = await RunState.fromString<undefined, typeof agent>(
+        agent,
+        state.toString(),
+      );
+      const resumed = await run(agent, restored, { session, maxTurns: 2 });
+      expect(resumed.finalOutput).toBe('Done');
+      expect(execute).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('restores a stream stopped right after a handoff', async () => {
+    const stop = new AbortController();
+    const receiver = new Agent({
+      name: 'Receiver',
+      model: new ScriptedModel([
+        modelStreamResponder(({ request }) => {
+          stop.abort();
+          request.signal?.throwIfAborted();
+          return [];
+        }),
+        [assistantMessage('Done')],
+      ]),
+    });
+    const transfer = handoff(receiver);
+    const agent = new Agent({
+      name: 'Operator',
+      model: new ScriptedModel([
+        [functionCall(transfer.toolName, {}, { callId: 'handoff-1' })],
+      ]),
+      handoffs: [transfer],
+    });
+    const session = new MemorySession();
+    const stream = await run(agent, 'Hello', {
+      stream: true,
+      session,
+      signal: stop.signal,
+    });
+    await stream.completed;
+
+    const restored = await RunState.fromString(agent, stream.state.toString());
+    const resumed = await run(agent, restored, { session });
+    expect(resumed.finalOutput).toBe('Done');
+    expect(await session.getItems()).toMatchObject([
+      { role: 'user' },
+      { type: 'function_call', callId: 'handoff-1' },
+      { type: 'function_call_result', callId: 'handoff-1' },
+      { role: 'assistant' },
+    ]);
+  });
+
   it('restores a failed stream when the Session saved its input', async () => {
     const session = new MemorySession();
     const failure = new Error('stream failed');

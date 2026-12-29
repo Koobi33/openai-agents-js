@@ -846,31 +846,6 @@ function comparableStoredItems(
   return currentItems;
 }
 
-export function hasUnpersistedToolExecution(
-  result: StreamedRunResult<any, any>,
-): boolean {
-  const state = result.state;
-  return result.newItems.some((item, index) => {
-    if (
-      index < state._currentTurnPersistedItemCount ||
-      item.type !== 'tool_call_output_item'
-    )
-      return false;
-    if (item.executionStatus === 'executed') return true;
-    // A handoff can rebuild an output without copying execution metadata.
-    // Consult the original invocation, but persist only the filtered history.
-    if (!item.callId) return false;
-    const original = state._completedToolInvocationEvidence
-      .get(item.agent)
-      ?.get(item.callId)?.items[1];
-    return (
-      original?.type === 'tool_call_output_item' &&
-      original.rawItem.type === item.rawItem.type &&
-      original.executionStatus === 'executed'
-    );
-  });
-}
-
 export function hasPendingStreamInput(state: RunState<any, any>): boolean {
   return pendingStreamInputs.has(state);
 }
@@ -1480,8 +1455,13 @@ function buildRunItemPersistencePlan(
     : [];
   const blockedSnapshotStart =
     state._generatedItems.length - blockedSnapshot.length;
+  // Reasoning is only valid with the item after it, which the next turn adds.
+  let end = items.length;
+  if (state._currentStep?.type === 'next_step_run_again') {
+    while (items[end - 1]?.type === 'reasoning_item') end -= 1;
+  }
   return buildCanonicalRunItemPersistencePlan({
-    items,
+    items: items.slice(0, end),
     alreadyPersistedCount: state._currentTurnPersistedItemCount ?? 0,
     currentDeferredIndexes: state._currentTurnDeferredSessionItemIndexes,
     outputBlocked,
