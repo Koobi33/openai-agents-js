@@ -481,8 +481,13 @@ export class OpenAIResponsesCompactionSession
       // The underlying session may clear the array returned by getItems in place.
       const previousItems = [...(await this.getAllUnderlyingSessionItems())];
       if (
-        automaticInput === undefined &&
-        !hasCompleteApprovalGroups(previousItems, 'manual')
+        (automaticInput === undefined &&
+          !hasCompleteApprovalGroups(previousItems, 'manual')) ||
+        // A retained user message expired. Writing it back would revive it.
+        !areAgentItemsEqual(
+          previousItems.slice(0, retainedUsers.length),
+          retainedUsers,
+        )
       ) {
         // The request incurred usage, but the refreshed history cannot be replaced.
         this.compactionCandidateItems = undefined;

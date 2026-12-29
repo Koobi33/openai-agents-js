@@ -1089,6 +1089,38 @@ describe('Runner compaction after an earlier compaction', () => {
     },
   );
 
+  it('does not bring back a retained question that expired during the request', async () => {
+    const {
+      newSession,
+      underlyingSession,
+      agent,
+      runner,
+      compact,
+      compactions,
+    } = setupRepeated();
+    const session = newSession();
+    for (const question of questions.slice(0, 3))
+      await runner.run(agent, question, { session });
+    const respond = compact.getMockImplementation()!;
+    compact.mockImplementationOnce(async (request) => {
+      const [, ...rest] = await underlyingSession.getItems();
+      await underlyingSession.clearSession();
+      await underlyingSession.addItems(rest);
+      return respond(request);
+    });
+    await runner.run(agent, questions[3], { session });
+    expect(asked(await session.getItems())).toEqual(questions.slice(1, 4));
+
+    // The history was left alone, so the next turn compacts it.
+    await runner.run(agent, questions[4], { session });
+    expect(compactions).toMatchObject([
+      { turn: 2 },
+      { turn: 4 },
+      { turn: 5, asked: questions.slice(2, 5) },
+    ]);
+    expect(asked(await session.getItems())).toEqual(questions.slice(1, 5));
+  });
+
   it('waits when a filter hides history written after the latest compaction', async () => {
     const { newSession, agent, runner, compactions } = setupRepeated();
     const session = newSession();
