@@ -1291,6 +1291,10 @@ export class UnixLocalSandboxClient implements SandboxClient<
     this.options = options;
   }
 
+  get defaultSnapshot() {
+    return this.options.snapshot;
+  }
+
   async create(
     args?: SandboxClientCreateArgs<UnixLocalSandboxClientOptions> | Manifest,
     manifestOptions?: UnixLocalSandboxClientOptions,

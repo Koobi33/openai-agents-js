@@ -5095,6 +5095,36 @@ describe('sandbox runner integration', () => {
     expect(plainClient.createCalls[0]?.snapshot).toBeUndefined();
   });
 
+  it.each(['constructor', 'run options'] as const)(
+    'uses the snapshot settings from the %s when the runner creates a UnixLocal session',
+    async (place) => {
+      const workspaceBaseDir = await mkdtemp(join(tmpdir(), 'sandbox-spec-'));
+      onTestFinished(() =>
+        rm(workspaceBaseDir, { recursive: true, force: true }),
+      );
+      const store = new InMemoryRemoteSnapshotStore();
+      const save = vi.spyOn(store, 'save');
+      const snapshot = { type: 'remote', store } as const;
+      const client = new UnixLocalSandboxClient({
+        workspaceBaseDir,
+        ...(place === 'constructor' ? { snapshot } : {}),
+      });
+      const agent = new SandboxAgent({
+        name: 'SandboxWorker',
+        model: new ScriptedModel([[fakeModelMessage('done')]]),
+      });
+
+      await run(agent, 'Hello', {
+        sandbox: {
+          client,
+          ...(place === 'run options' ? { options: { snapshot } } : {}),
+        },
+      });
+
+      expect(save).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('does not replace an explicit snapshot for default snapshot clients', async () => {
     const client = new DefaultSnapshotFakeSandboxClient();
     const sandboxAgent = new SandboxAgent({

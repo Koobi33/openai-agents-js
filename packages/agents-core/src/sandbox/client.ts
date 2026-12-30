@@ -131,6 +131,11 @@ export interface SandboxClient<
   backendId: string;
   supportsDefaultOptions?: boolean;
   /**
+   * Snapshot settings used when the run does not set any. The runner reads them
+   * only if `supportsDefaultOptions` is true.
+   */
+  readonly defaultSnapshot?: SnapshotSpec;
+  /**
    * Delegates manifest environment preparation to the client execution
    * context. The runner preserves unresolved environment references; the
    * client must resolve them and validate environment-backed credentials

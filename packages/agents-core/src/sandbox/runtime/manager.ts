@@ -2540,7 +2540,9 @@ export class SandboxRuntimeManager<TContext> {
     if (!client.supportsDefaultOptions) {
       return undefined;
     }
-    return { type: 'local' };
+    const options = this.sandboxConfig?.options as
+      { snapshot?: SnapshotSpec } | undefined;
+    return options?.snapshot ?? client.defaultSnapshot ?? { type: 'local' };
   }
 
   private agentKey(agent: SandboxAgent<TContext, AgentOutputType>): string {
