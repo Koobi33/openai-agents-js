@@ -130,6 +130,8 @@ export interface SandboxClient<
 > {
   backendId: string;
   supportsDefaultOptions?: boolean;
+  /** Snapshot settings of this client, used when the run does not set any. */
+  readonly defaultSnapshot?: SnapshotSpec;
   /**
    * Delegates manifest environment preparation to the client execution
    * context. The runner preserves unresolved environment references; the

@@ -1363,6 +1363,10 @@ export class DockerSandboxClient implements SandboxClient<
     };
   }
 
+  get defaultSnapshot() {
+    return this.options.snapshot;
+  }
+
   async create(
     args?: SandboxClientCreateArgs<DockerSandboxClientOptions> | Manifest,
     manifestOptions?: DockerSandboxClientOptions,
