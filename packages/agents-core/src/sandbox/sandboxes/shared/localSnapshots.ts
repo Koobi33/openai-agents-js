@@ -44,8 +44,12 @@ export type LocalSnapshotFingerprint = {
 // Runtime-only bind destinations survive state copies but never enter serialized state.
 export const localSnapshotMountTargets = Symbol('localSnapshotMountTargets');
 
+// Runtime-only too: the snapshot that this live session saved itself.
+const savedLocalSnapshot = Symbol('savedLocalSnapshot');
+
 export type LocalSnapshotState = {
   [localSnapshotMountTargets]?: readonly string[];
+  [savedLocalSnapshot]?: LocalSandboxSnapshot | null;
   workspaceRootPath: string;
   manifest: Manifest;
   snapshotExcludedPaths?: Iterable<string>;
@@ -182,8 +186,10 @@ export async function replaceLocalSnapshot<TState extends LocalSnapshotState>(
   state: TState,
   snapshot: LocalSandboxSnapshot | null,
 ): Promise<void> {
-  const previousSnapshot = state.snapshot;
+  // A restored snapshot still belongs to the caller's saved state.
+  const previousSnapshot = state[savedLocalSnapshot];
   state.snapshot = snapshot;
+  state[savedLocalSnapshot] = snapshot;
   if (
     previousSnapshot?.type === 'local' &&
     previousSnapshot.path !== snapshot?.path &&

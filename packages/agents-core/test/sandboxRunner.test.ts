@@ -10002,6 +10002,114 @@ describe('sandbox runner integration', () => {
     },
   );
 
+  it.each(['local', 'remote'] as const)(
+    'can resume the same saved session state again after a run fails with %s snapshots',
+    async (type) => {
+      const baseDir = await mkdtemp(join(tmpdir(), 'sandbox-resume-'));
+      onTestFinished(() => rm(baseDir, { recursive: true, force: true }));
+      const client = new UnixLocalSandboxClient({
+        workspaceBaseDir: baseDir,
+        snapshot:
+          type === 'remote'
+            ? { type, store: new InMemoryRemoteSnapshotStore() }
+            : { type, baseDir },
+      });
+      const session = await client.create(new Manifest());
+      await session.execCommand({ cmd: 'echo saved > notes.txt' });
+      const saved = JSON.stringify(
+        await client.serializeSessionState(session.state),
+      );
+      await session.close();
+      const failure = new Error('Temporary model failure');
+      const agent = new SandboxAgent({
+        name: 'Worker',
+        model: new ScriptedModel([
+          modelResponder(() => {
+            throw failure;
+          }),
+          [
+            functionCall(
+              'exec_command',
+              { cmd: 'cat notes.txt' },
+              { callId: 'read' },
+            ),
+          ],
+          [fakeModelMessage('finished')],
+        ]),
+      });
+      const resume = async () =>
+        await run(agent, 'Continue', {
+          sandbox: {
+            client,
+            sessionState: await client.deserializeSessionState(
+              JSON.parse(saved),
+            ),
+          },
+        });
+      await expect(resume()).rejects.toBe(failure);
+      const retry = await resume();
+      expect(retry.finalOutput).toBe('finished');
+      expect(JSON.stringify(retry.history)).toContain('saved');
+    },
+  );
+
+  it('can resume the same serialized RunState again after a UnixLocal run fails', async () => {
+    const baseDir = await mkdtemp(join(tmpdir(), 'sandbox-resume-'));
+    onTestFinished(() => rm(baseDir, { recursive: true, force: true }));
+    const sandbox = () => ({
+      client: new UnixLocalSandboxClient({ workspaceBaseDir: baseDir }),
+      snapshot: { type: 'local', baseDir },
+    });
+    const failure = new Error('Temporary model failure');
+    const agent = new SandboxAgent({
+      name: 'Worker',
+      tools: [
+        tool({
+          name: 'confirm',
+          description: 'Confirm the request.',
+          parameters: z.object({}),
+          needsApproval: true,
+          execute: async () => 'confirmed',
+        }),
+      ],
+      model: new ScriptedModel([
+        [
+          functionCall(
+            'exec_command',
+            { cmd: 'echo saved > notes.txt' },
+            { callId: 'write' },
+          ),
+        ],
+        [functionCall('confirm', {}, { callId: 'approval' })],
+        modelResponder(() => {
+          throw failure;
+        }),
+        [
+          functionCall(
+            'exec_command',
+            { cmd: 'cat notes.txt' },
+            { callId: 'read' },
+          ),
+        ],
+        [fakeModelMessage('finished')],
+      ]),
+    });
+    const first = await run(agent, 'Start', { sandbox: sandbox() });
+    const saved = first.state.toString();
+    const resume = async () => {
+      const state = await RunState.fromString<undefined, typeof agent>(
+        agent,
+        saved,
+      );
+      state.approve(state.getInterruptions()[0]!);
+      return await run(agent, state, { sandbox: sandbox() });
+    };
+    await expect(resume()).rejects.toBe(failure);
+    const retry = await resume();
+    expect(retry.finalOutput).toBe('finished');
+    expect(JSON.stringify(retry.history)).toContain('saved');
+  });
+
   async function cancelWorkerStream(
     sandbox: { client: FakeSandboxClient; cwd?: string },
     returnToRouter: boolean,
